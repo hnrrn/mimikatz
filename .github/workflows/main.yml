@@ -131,8 +131,9 @@ jobs:
             /p:SolutionDir="$slnDir"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      # 打包方式对齐 appveyor.yml：只包含平台输出目录 + 三个根目录文件，
-      # 并按 notrunk.lst 排除 obj/lib 等中间文件。
+      # 打包方式对齐 appveyor.yml：只包含平台输出目录 + 三个根目录文件。
+      # 不使用 7-Zip 的 -xr@listfile 语法（部分版本/PowerShell 组合下会报
+      # "The file operation error for listfile"），改为读取 notrunk.lst 后生成 -xr! 参数。
       - name: Package artifacts
         if: ${{ inputs.upload_artifact }}
         shell: pwsh
@@ -141,12 +142,35 @@ jobs:
           $config   = '${{ inputs.configuration }}'
           $base     = "mimikatz_${config}_${platform}"
           $password = '${{ github.event.repository.name }}'
-          Push-Location $env:GITHUB_WORKSPACE
+          $root     = $env:GITHUB_WORKSPACE
+          $outDir   = Join-Path $root $platform
+
+          foreach ($required in @($outDir, (Join-Path $root 'README.md'))) {
+            if (-not (Test-Path -LiteralPath $required)) { throw "Missing required path: $required" }
+          }
+
+          $exclude = @()
+          $listFile = Join-Path $root 'notrunk.lst'
+          if (Test-Path -LiteralPath $listFile) {
+            foreach ($line in @(Get-Content -LiteralPath $listFile)) {
+              $pattern = $line.Trim()
+              if ($pattern) { $exclude += "-xr!$pattern" }
+            }
+          } else {
+            # notrunk.lst 缺失时的等价兜底，行为与原清单一致
+            $exclude = @('-xr!*.obj', '-xr!*.lib', '-xr!*.exp', '-xr!*.kirbi',
+                         '-xr!*.log', '-xr!*.hiv', '-xr!*.key', '-xr!*.reg',
+                         '-xr!*.pfx', '-xr!*.cer', '-xr!*.pvk', '-xr!*.ndr',
+                         '-xr!*.der', '-xr!*.dmp')
+          }
+          Write-Host "Exclude patterns: $($exclude -join ' ')"
+
+          Push-Location $root
           try {
-            & 7z a -tzip -mx=9 -xr@notrunk.lst "${base}.zip" ".\$platform" README.md kiwi_passwords.yar mimicom.idl
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            & 7z a -t7z -mx=9 -ms=on -mhe=on "-p$password" -xr@notrunk.lst "${base}_password.7z" ".\$platform" README.md kiwi_passwords.yar mimicom.idl
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & 7z a -tzip -mx=9 "${base}.zip" ".\$platform" README.md kiwi_passwords.yar mimicom.idl @exclude
+            if ($LASTEXITCODE -ne 0) { throw "7z zip failed with exit code $LASTEXITCODE" }
+            & 7z a -t7z -mx=9 -ms=on -mhe=on "-p$password" "${base}_password.7z" ".\$platform" README.md kiwi_passwords.yar mimicom.idl @exclude
+            if ($LASTEXITCODE -ne 0) { throw "7z encrypted archive failed with exit code $LASTEXITCODE" }
           } finally {
             Pop-Location
           }
