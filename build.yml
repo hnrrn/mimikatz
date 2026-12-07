@@ -1,0 +1,177 @@
+name: Build mimikatz (crypto_capi_w11-22h2)
+
+# 只允许手动触发：仓库 Actions 页面 -> Build mimikatz -> Run workflow
+on:
+  workflow_dispatch:
+    inputs:
+      configuration:
+        description: '编译配置'
+        required: true
+        default: 'Release'
+        type: choice
+        options:
+          - Release
+          - Second_Release_PowerShell   # 输出 powerkatz.dll
+          - Simple_DLL                  # 输出 mimikatz.dll
+      platform:
+        description: '目标架构'
+        required: true
+        default: 'x64'
+        type: choice
+        options:
+          - x64
+          - Win32
+          - ARM64       # 需要 runner 安装 ARM64 构建工具
+      toolset:
+        description: 'MSVC 平台工具集（windows-2022 自带 v143）'
+        required: true
+        default: 'v143'
+        type: choice
+        options:
+          - v143        # Visual Studio 2022，runner 默认
+          - v142        # 需自行安装 VS2019 工具集
+          - v141        # 需自行安装 VS2017 工具集
+      ref:
+        description: '要检出的分支 / tag（留空则使用触发时选择的分支）'
+        required: false
+        default: 'crypto_capi_w11-22h2'
+        type: string
+      relax_warnings:
+        description: '关闭 warnings-as-errors（老项目用新工具集时建议开启）'
+        required: false
+        default: true
+        type: boolean
+      upload_artifact:
+        description: '上传编译产物为 Artifact'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+          fetch-depth: 1
+
+      - name: Setup MSBuild
+        uses: microsoft/setup-msbuild@v2
+        with:
+          vs-version: '[17.0,18.0)'
+
+      # 对应原项目 appveyor.yml 的 before_build：
+      # 旧版 SDK 7.1A 的 ntsecapi.h 中 RtlDecryptMemory 缺少 __stdcall，会和项目自身声明冲突。
+      # 仅在文件存在且匹配到该签名时打补丁，现代 SDK 上自动跳过。
+      - name: Patch ntsecapi.h (same workaround as appveyor.yml)
+        shell: pwsh
+        run: |
+          $headers = @()
+          $legacy = 'C:\Program Files (x86)\Microsoft SDKs\Windows\v7.1A\Include\ntsecapi.h'
+          if (Test-Path -LiteralPath $legacy) { $headers += $legacy }
+          $sdkRoot = 'C:\Program Files (x86)\Windows Kits\10\Include\10.0.17763.0'
+          if (Test-Path -LiteralPath $sdkRoot) {
+            $headers += @((Get-ChildItem -LiteralPath $sdkRoot -Recurse -Filter 'ntsecapi.h' -File).FullName)
+          }
+          foreach ($header in ($headers | Select-Object -Unique)) {
+            $original = @(Get-Content -LiteralPath $header)
+            $patched  = @($original | ForEach-Object { $_ -replace '^RtlDecryptMemory\(', '__stdcall RtlDecryptMemory(' })
+            if (($original -join "`n") -ne ($patched -join "`n")) {
+              Set-Content -LiteralPath $header -Value $patched
+              Write-Host "Patched: $header"
+            }
+          }
+
+      # vcxproj 里把 TreatWarningAsError / TreatLinkerWarningAsErrors 写死为 true，
+      # 命令行 /p: 无法覆盖 item metadata，因此这里直接改工程文件（仅影响本次 runner）。
+      - name: Relax warnings-as-errors
+        if: ${{ inputs.relax_warnings }}
+        shell: pwsh
+        run: |
+          foreach ($proj in @('mimikatz\mimikatz.vcxproj', 'mimilib\mimilib.vcxproj')) {
+            $path = Join-Path $env:GITHUB_WORKSPACE $proj
+            if (-not (Test-Path -LiteralPath $path)) { continue }
+            $text = Get-Content -LiteralPath $path -Raw
+            $text = $text.Replace('<TreatWarningAsError>true</TreatWarningAsError>', '<TreatWarningAsError>false</TreatWarningAsError>')
+            $text = $text.Replace('<TreatLinkerWarningAsErrors>true</TreatLinkerWarningAsErrors>', '<TreatLinkerWarningAsErrors>false</TreatLinkerWarningAsErrors>')
+            Set-Content -LiteralPath $path -Value $text -NoNewline
+            Write-Host "Relaxed warnings in $proj"
+          }
+
+      # 不构建整个 solution：mimidrv 是 Makefile 工程，需要 WinDDK 7.1，
+      # CI 环境没有该 SDK，原 README 也说明驱动是可选的。
+      - name: Build mimikatz
+        shell: pwsh
+        run: |
+          $slnDir = "$($env:GITHUB_WORKSPACE)\"
+          msbuild mimikatz\mimikatz.vcxproj /m /nologo `
+            /p:Configuration=${{ inputs.configuration }} `
+            /p:Platform=${{ inputs.platform }} `
+            /p:PlatformToolset=${{ inputs.toolset }} `
+            /p:WindowsTargetPlatformVersion=10.0.17763.0 `
+            /p:SolutionDir="$slnDir"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # mimilib 只定义了 Release 配置；其他两个配置下跳过。
+      - name: Build mimilib
+        if: ${{ inputs.configuration == 'Release' }}
+        shell: pwsh
+        run: |
+          $slnDir = "$($env:GITHUB_WORKSPACE)\"
+          msbuild mimilib\mimilib.vcxproj /m /nologo `
+            /p:Configuration=Release `
+            /p:Platform=${{ inputs.platform }} `
+            /p:PlatformToolset=${{ inputs.toolset }} `
+            /p:WindowsTargetPlatformVersion=10.0.17763.0 `
+            /p:SolutionDir="$slnDir"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # 打包方式对齐 appveyor.yml：只包含平台输出目录 + 三个根目录文件，
+      # 并按 notrunk.lst 排除 obj/lib 等中间文件。
+      - name: Package artifacts
+        if: ${{ inputs.upload_artifact }}
+        shell: pwsh
+        run: |
+          $platform = '${{ inputs.platform }}'
+          $config   = '${{ inputs.configuration }}'
+          $base     = "mimikatz_${config}_${platform}"
+          $password = '${{ github.event.repository.name }}'
+          Push-Location $env:GITHUB_WORKSPACE
+          try {
+            & 7z a -tzip -mx=9 -xr@notrunk.lst "${base}.zip" ".\$platform" README.md kiwi_passwords.yar mimicom.idl
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & 7z a -t7z -mx=9 -ms=on -mhe=on "-p$password" -xr@notrunk.lst "${base}_password.7z" ".\$platform" README.md kiwi_passwords.yar mimicom.idl
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Pop-Location
+          }
+
+      - name: Upload artifacts
+        if: ${{ inputs.upload_artifact }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: mimikatz-${{ inputs.configuration }}-${{ inputs.platform }}
+          path: |
+            mimikatz_*.zip
+            mimikatz_*.7z
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Write job summary
+        if: always()
+        shell: pwsh
+        run: |
+          @(
+            '## Build summary',
+            '',
+            "- Configuration: ${{ inputs.configuration }}",
+            "- Platform: ${{ inputs.platform }}",
+            "- Toolset: ${{ inputs.toolset }}",
+            "- Ref: ${{ inputs.ref }}",
+            "- Triggered by: @${{ github.actor }}"
+          ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
